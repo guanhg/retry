@@ -14,5 +14,12 @@ func TestRetryFunc(t *testing.T) {
 		return "", NewRetryError("retry", errors.New("happy"))
 	}
 
-	Do(context.TODO(), exec, WithStrategy(NewConstantBackoff(3, time.Second)))
+	Do(
+		context.Background(),
+		exec,
+		WithStrategy(NewConstantBackoff(3, time.Second)),
+		WithShouldRetryFunc(func(err error) bool {
+			return true
+		}),
+	)
 }

@@ -2,79 +2,123 @@ package retry
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
 
 	"github.com/IBM/sarama"
+	"github.com/redis/go-redis/v9"
 	"github.com/sirupsen/logrus"
 )
 
-type DummyMessageHandler[T any] struct {
+type example struct {
+	Name string `json:"name"`
+	ID   int    `json:"id"`
 }
 
-func NewDummyMessageHandler[T any]() *DummyMessageHandler[T] {
-	return &DummyMessageHandler[T]{}
-}
-
-func (m *DummyMessageHandler[T]) Try(ctx context.Context, msg T) error {
-	logrus.Info(msg)
-	return NewRetryError("Retry", errors.New("happy"))
-}
-
-func (m *DummyMessageHandler[T]) Final(ctx context.Context, msg T) {
-	// 直接忽略
-	logrus.Info("MessageIgnore: ", msg)
-}
-
-// ----------------- kafka ------------------------
-// 错误是否可重试
-func ProducerShouldRetry(err error) bool {
-	return true
-}
-
-// 可重试消息
-type ProducerRetry[T any] struct {
-	Producer sarama.SyncProducer
-}
-
-func (p *ProducerRetry[T]) Try(ctx context.Context, msg T) error {
-	// 类型断言，确保msg是*sarama.ProducerMessage类型
-	producerMsg, ok := any(msg).(*sarama.ProducerMessage)
-	if !ok {
-		return errors.New("message is not of type *sarama.ProducerMessage")
-	}
-
-	part, offset, err := p.Producer.SendMessage(producerMsg)
-	if err != nil {
-		logrus.Errorf("kafka producer: partition %d, offset %d ", part, offset)
-		return WrapErrorWithShould("kafka producer", err, ProducerShouldRetry)
-	}
-	return nil
-}
-
-func (p *ProducerRetry[T]) Final(ctx context.Context, msg T) {
-	// 直接忽略
-	// 也可发送到死信队列
+type redisItem struct {
+	key   string
+	value interface{}
 }
 
 func TestRetryMessage(t *testing.T) {
-	var messages = []string{"test1", "test2", "test3"}
+	var messages = []example{{Name: "a", ID: 1}, {Name: "b", ID: 2}, {Name: "c", ID: 3}}
 
-	retry := NewRetryHandler(
-		context.Background(),
-		NewDummyMessageHandler[string](),
-		WithStrategy(NewConstantBackoff(3, 100*time.Millisecond)),
-	)
+	t.Run("example", func(t *testing.T) {
+		retry := NewRetryHandler(
+			context.Background(),
+			NewAdapter(
+				func(ctx context.Context, msg example) error {
+					logrus.Info(msg)
+					return NewRetryError("Retry", errors.New("happy"))
+				}, // try
+				func(ctx context.Context, msg example) {
+					logrus.Info("MessageIgnore: ", msg)
+				}, // final
+			),
+			WithStrategy(NewConstantBackoff(3, 100*time.Millisecond)),
+		)
 
-	_ = NewRetryHandler(
-		context.Background(),
-		&ProducerRetry[*sarama.ProducerMessage]{},
-	)
+		for _, msg := range messages {
+			retry.Try(context.Background(), msg)
+		}
+	})
 
-	for _, msg := range messages {
-		retry.Try(context.TODO(), msg)
-	}
+	t.Run("kafka", func(t *testing.T) {
+		// 需要先创建producer
+		var producer sarama.SyncProducer
+
+		// 定义哪些错误可以重试，默认所有
+		ProducerShouldRetry := func(error) bool {
+			return true
+		}
+
+		retry := NewRetryHandler(
+			context.Background(),
+			NewAdapter(
+				func(ctx context.Context, msg *sarama.ProducerMessage) error {
+					part, offset, err := producer.SendMessage(msg)
+					if err != nil {
+						logrus.Errorf("error: %v, kafka: partition %d, offset %d ", err, part, offset)
+						return err
+					}
+					logrus.Infof("success: %v", msg)
+					return nil
+				}, // try
+				func(ctx context.Context, msg *sarama.ProducerMessage) {
+					// 忽略/发送死信队列/存储数据库等
+				}, // final
+			),
+			WithStrategy(NewConstantBackoff(3, 100*time.Millisecond)),
+			WithShouldRetryFunc(ProducerShouldRetry),
+		)
+
+		for _, msg := range messages {
+			m, _ := json.Marshal(msg)
+			retry.Try(context.Background(), &sarama.ProducerMessage{
+				Topic: "retry",
+				Value: sarama.ByteEncoder(m),
+			})
+		}
+	})
+
+	t.Run("redis", func(t *testing.T) {
+		// 需要先创建redis客户端
+		var rds redis.Client = *redis.NewClient(&redis.Options{
+			Addr: "localhost:6380", // error: connect
+		})
+		// 定义哪些错误可以重试，默认所有
+		ProducerShouldRetry := func(error) bool {
+			return true
+		}
+
+		retry := NewRetryHandler(
+			context.Background(),
+			NewAdapter(
+				func(ctx context.Context, msg *redisItem) error {
+					err := rds.Set(ctx, msg.key, msg.value, time.Minute).Err()
+					if err != nil {
+						logrus.Errorf("error: %v, message: %v ", err, msg)
+						return WrapErrorWithShould("redis", err, ProducerShouldRetry)
+					}
+					logrus.Infof("success: %v", msg)
+					return nil
+				}, // try
+				func(ctx context.Context, msg *redisItem) {
+					// 忽略/发送死信队列/存储数据库等
+					logrus.Infof("Ignore: %v", msg)
+				}, // final
+			),
+			WithStrategy(NewNoneRetry()),
+		)
+		for _, msg := range messages {
+			retry.Try(context.Background(), &redisItem{
+				key:   msg.Name,
+				value: msg.ID,
+			})
+		}
+	})
 
 	select {}
 }

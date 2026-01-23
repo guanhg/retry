@@ -9,16 +9,63 @@ import (
 )
 
 // MessageHandler 消息处理
-// T 为消息类型
-// Try 消息尝试处理,比如发送/消费/忽略/转发等
-// Final 发生不可重试错误或超过可重试次数时的方案, 比如忽略/发送到死信队列等
+//   - T 为消息类型
+//   - Try 消息尝试处理,比如发送/消费/忽略/转发等
+//   - Final 发生不可重试错误或超过可重试次数时的方案, 比如忽略/发送到死信队列/记录数据库等
 type MessageHandler[T any] interface {
-	Try(ctx context.Context, t T) error
+	Try(context.Context, T) error
 	Final(context.Context, T)
+}
+
+//	Adapter MessageHandler适配器
+//
+// 举例:
+//
+//	type example struct {
+//		  Name string `json:"name"`
+//		  ID   int    `json:"id"`
+//	}
+//
+// retry := NewRetryHandler(
+//
+//	  context.Background(),
+//	  NewAdapter(
+//		  func(ctx context.Context, msg example) error {
+//			 fmt.Println(msg)
+//			 return NewRetryError("Retry", errors.New("happy"))
+//		  }, // Try
+//		  func(ctx context.Context, msg example) {
+//			 // 忽略
+//		  }, // Final
+//	  ),
+//	  WithStrategy(NewConstantBackoff(3, 100*time.Millisecond)),
+//
+// )
+type Adapter[T any] struct {
+	try   func(context.Context, T) error
+	final func(context.Context, T)
+}
+
+func NewAdapter[T any](try func(context.Context, T) error, final func(context.Context, T)) MessageHandler[T] {
+	return &Adapter[T]{
+		try:   try,
+		final: final,
+	}
+}
+
+func (t *Adapter[T]) Try(ctx context.Context, msg T) error {
+	return t.try(ctx, msg)
+}
+
+func (t *Adapter[T]) Final(ctx context.Context, msg T) {
+	t.final(ctx, msg)
 }
 
 // ------------------------------ RetryHandler ------------------------------
 // RetryHandler 消息重试处理器
+// 功能说明:
+//
+//	使用本地缓存来存储可重试消息，并等待backoff时间再次执行Try操作
 type RetryHandler[T any] struct {
 	// 消息输入/输出/缓存
 	input, output chan *retryItem[T]
@@ -49,6 +96,7 @@ func NewRetryHandler[T any](ctx context.Context, handler MessageHandler[T], opts
 	return rh
 }
 
+// cache 缓存消息
 func (rh *RetryHandler[T]) cache(ctx context.Context) {
 	var (
 		input  = rh.input
@@ -94,12 +142,12 @@ func (rh *RetryHandler[T]) Len() int {
 	return <-rh.length
 }
 
-// HandleMessage 接口方法实现
+// Try 尝试操作消息
 func (rh *RetryHandler[T]) Try(ctx context.Context, msg T) error {
 	return rh.retry(ctx, msg, 0)
 }
 
-// retryHandleMessage 重试处理异常消息
+// retry 重试消息
 func (rh *RetryHandler[T]) retry(ctx context.Context, msg T, attempt int) error {
 	if rh.handler == nil {
 		return errors.New("message handler is nil")

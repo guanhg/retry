@@ -82,9 +82,11 @@ func (r *retry[T]) Do(ctx context.Context, exec ExecFunc[T]) (T, error) {
 	var attempt = 0
 	for {
 		result, err = exec(ctx)
-		if err != nil {
-			errs = append(errs, err)
+		if err == nil {
+			return result, nil
 		}
+
+		errs = append(errs, err)
 		if r.opts.ShouldRetryFunc != nil {
 			err = WrapErrorWithShould("retry", err, r.opts.ShouldRetryFunc)
 		}
