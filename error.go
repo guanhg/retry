@@ -20,7 +20,7 @@ type RetryError struct {
 
 func (e *RetryError) Error() string {
 	if e.Code != "" {
-		return fmt.Sprintf("Retry Code: %s, Cause: %s", e.Code, e.Cause.Error())
+		return fmt.Sprintf("Code: %s, Cause: %s", e.Code, e.Cause.Error())
 	}
 	return fmt.Sprintf("Retry Cause: %s", e.Error())
 }

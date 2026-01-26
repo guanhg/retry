@@ -10,13 +10,9 @@ import (
 )
 
 type example struct {
-	Name string `json:"name"`
-	ID   int    `json:"id"`
-}
-
-type redisItem struct {
-	key   string
-	value interface{}
+	Name   string        `json:"name"`
+	ID     int           `json:"id"`
+	Expire time.Duration `json:"expire"`
 }
 
 func TestRetryMessage(t *testing.T) {
@@ -24,21 +20,38 @@ func TestRetryMessage(t *testing.T) {
 
 	t.Run("example", func(t *testing.T) {
 		retry := NewRetryHandler(
-			context.Background(),
-			NewAdapter(
+			NewMessageHandler(
 				func(ctx context.Context, msg example) error {
 					logrus.Info(msg)
-					return NewRetryError("Retry", errors.New("happy"))
+					time.Sleep(200 * time.Millisecond) // 模拟消息处理时间
+					return NewRetryError("Retry", errors.New("something happened"))
 				}, // try
-				func(ctx context.Context, msg example) {
-					logrus.Info("MessageIgnore: ", msg)
+				func(ctx context.Context, msg example, err error) {
+					logrus.Errorf("error: %v, message: %v", err, msg)
 				}, // final
 			),
 			WithStrategy(NewConstantBackoff(3, 100*time.Millisecond)),
+			WithShouldRetryFunc(func(err error) bool {
+				return true
+			}),
 		)
 
+		var ctx context.Context = context.Background()
 		for _, msg := range messages {
-			retry.Try(context.Background(), msg)
+			if msg.ID == 1 { // 消息重试3次
+
+			}
+			if msg.ID == 2 { // 重试2次后因context超时停止
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, 300*time.Millisecond)
+				defer cancel()
+			}
+			if msg.ID == 3 { // 关闭handler，消息不再可用
+				retry.Close()
+			}
+			if err := retry.Try(ctx, msg); err != nil {
+				logrus.Errorf("error: %v, message: %v", err, msg)
+			}
 		}
 	})
 	/*
@@ -52,8 +65,7 @@ func TestRetryMessage(t *testing.T) {
 			}
 
 			retry := NewRetryHandler(
-				context.Background(),
-				NewAdapter(
+				NewMessageHandler(
 					func(ctx context.Context, msg *sarama.ProducerMessage) error {
 						part, offset, err := producer.SendMessage(msg)
 						if err != nil {
@@ -63,7 +75,7 @@ func TestRetryMessage(t *testing.T) {
 						logrus.Infof("success: %v", msg)
 						return nil
 					}, // try
-					func(ctx context.Context, msg *sarama.ProducerMessage) {
+					func(ctx context.Context, msg *sarama.ProducerMessage, err error) {
 						// 忽略/发送死信队列/存储数据库等
 					}, // final
 				),
@@ -84,7 +96,7 @@ func TestRetryMessage(t *testing.T) {
 		t.Run("redis", func(t *testing.T) {
 			// 需要先创建redis客户端
 			var rds redis.Client = *redis.NewClient(&redis.Options{
-				Addr: "localhost:6380", // error: connect
+				Addr: "localhost:6380", // error: connect refused
 			})
 			// 定义哪些错误可以重试，默认所有
 			ProducerShouldRetry := func(error) bool {
@@ -92,10 +104,9 @@ func TestRetryMessage(t *testing.T) {
 			}
 
 			retry := NewRetryHandler(
-				context.Background(),
-				NewAdapter(
-					func(ctx context.Context, msg *redisItem) error {
-						err := rds.Set(ctx, msg.key, msg.value, time.Minute).Err()
+				NewMessageHandler(
+					func(ctx context.Context, msg example) error {
+						err := rds.Set(msg.Name, msg.ID, msg.Expire).Err()
 						if err != nil {
 							logrus.Errorf("error: %v, message: %v ", err, msg)
 							return WrapErrorWithShould("redis", err, ProducerShouldRetry)
@@ -103,20 +114,17 @@ func TestRetryMessage(t *testing.T) {
 						logrus.Infof("success: %v", msg)
 						return nil
 					}, // try
-					func(ctx context.Context, msg *redisItem) {
+					func(ctx context.Context, msg example, err error) {
 						// 忽略/发送死信队列/存储数据库等
-						logrus.Infof("Ignore: %v", msg)
+						logrus.Errorf("error: %v, message: %v ", err, msg)
 					}, // final
 				),
 				WithStrategy(NewNoneRetry()),
 			)
 			for _, msg := range messages {
-				retry.Try(context.Background(), &redisItem{
-					key:   msg.Name,
-					value: msg.ID,
-				})
+				retry.Try(context.Background(), msg)
 			}
 		})
 	*/
-	select {}
+	time.Sleep(3 * time.Second)
 }

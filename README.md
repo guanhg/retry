@@ -35,21 +35,35 @@ type example struct {
 var messages = []example{{Name: "a", ID: 1}, {Name: "b", ID: 2}, {Name: "c", ID: 3}}
 
 h := retry.NewRetryHandler(
-    context.Background(),
-    NewAdapter(  // MessageHandler接口的适配
+    NewMessageHandler(  // MessageHandler接口实现
         func(ctx context.Context, msg example) error {
             logrus.Info(msg)
-            return NewRetryError("Retry", errors.New("happy"))  // 返回可重试错误
-        }, // try: 尝试处理消息方法
-        func(ctx context.Context, msg example) {
-            logrus.Info("MessageIgnore: ", msg)
-        }, // final: 消息无法处理(如果超过重试次数或发生不可重试错误)时终极方法, 比如忽略/发送死信队列/存储数据库等
+            time.Sleep(200 * time.Millisecond) // 模拟消息处理时间
+            return NewRetryError("", errors.New("something happened"))  // 返回可重试错误
+        }, // Try: 尝试处理消息方法
+        func(ctx context.Context, msg example, err error) {
+            logrus.Errorf("error: %v, message: %v", err, msg)
+        }, // Final: 消息无法处理(如果超过重试次数或发生不可重试错误)时终极方法, 比如忽略/发送死信队列/存储数据库等
     ),
     WithStrategy(NewConstantBackoff(3, 100*time.Millisecond)), //最多可重试3次，每次间隔100ms
 )
 // 处理消息
+var ctx context.Context = context.Background()
 for _, msg := range messages {
-    h.Try(context.Background(), msg)
+    if msg.ID == 1 { // 消息重试3次
+
+    }
+    if msg.ID == 2 { // 重试2次后因context超时停止
+        var cancel context.CancelFunc
+        ctx, cancel = context.WithTimeout(ctx, 300*time.Millisecond)
+        defer cancel()
+    }
+    if msg.ID == 3 { // 关闭handler，消息不再可用
+        h.Close()
+    }
+    if err := h.Try(ctx, msg); err != nil {
+        logrus.Errorf("error: %v, message: %v", err, msg)
+    }
 }
 ```
 
@@ -70,8 +84,7 @@ type redisItem struct {
 }
 
 h := NewRetryHandler(
-    context.Background(),
-    NewAdapter(
+    NewMessageHandler(
         func(ctx context.Context, msg *redisItem) error {
             err := rds.Set(ctx, msg.key, msg.value, time.Minute).Err()
             if err != nil {
@@ -80,10 +93,10 @@ h := NewRetryHandler(
             }
             logrus.Infof("success: %v", msg)
             return nil
-        }, // try
-        func(ctx context.Context, msg *redisItem) {
-            logrus.Infof("Ignore: %v", msg)
-        }, // final
+        }, // Try
+        func(ctx context.Context, msg *redisItem, err error) {
+            logrus.Errorf("error: %v, message: %v ", err, msg)
+        }, // Final
     ),
     WithStrategy(NewConstantBackoff(3, 100*time.Millisecond)),
     WithShouldRetryFunc(shouldRetry),

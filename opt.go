@@ -9,7 +9,7 @@ const (
 )
 
 type Options struct {
-	ShouldRetryFunc ShouldRetryFunc // 根据错误判断是否应该停止重试
+	ShouldRetryFunc ShouldRetryFunc // 自定义可重试错误
 	Strategy        RetryStrategy   // 退避策略
 }
 
@@ -23,10 +23,10 @@ func NewOptions() *Options {
 }
 
 func applyDefault(o *Options) {
-	o.ShouldRetryFunc = func(err error) bool {
-		return err != nil
-	}
-	o.Strategy = NewConstantBackoff(DefaultRetries, DefaultBaseBackoff)
+	// 默认所有错误都可重试
+	o.ShouldRetryFunc = nil
+	// 默认不使用重试策略，即不重试
+	o.Strategy = NewNoneRetry()
 }
 
 func WithShouldRetryFunc(should ShouldRetryFunc) Option {
